@@ -18,6 +18,10 @@ A broadcast-style **Family Feud** web game built for living-room family game nig
   - Built-in **Custom Question Builder** (saved in `localStorage`) so you can sneak in family inside jokes.
 - **Zero Dependencies & Pure Web Audio**
   - Synthesized game-show bell dings, harsh strike buzzers, podium buzzers, steal stings, and victory fanfares — works anywhere with no broken audio files.
+- **TV Broadcast Mode & Full-Screen Saved PWA**
+  - Zero-scroll `100dvh` horizontal widescreen layout designed for casting to living-room TVs, including a compact side-rail scoreboard layout for landscape phones and tablets.
+  - Tap **📺 TV View** (or press `T`) to hide chrome and maximize the gold board & typography; Screen Wake Lock keeps your casting device awake automatically.
+  - Installable full-screen Progressive Web App (`display: fullscreen`, `manifest.webmanifest`, iOS `apple-mobile-web-app-capable` + `black-translucent` edge-to-edge safe areas, and offline Service Worker).
 
 ## Keyboard Shortcuts
 
@@ -28,6 +32,7 @@ A broadcast-style **Family Feud** web game built for living-room family game nig
 | `1` – `8` | Reveal answer tile #1–#8 (Host Mode) |
 | `X` | Strike / Wrong answer (Host Mode) |
 | `Space` | Reveal next Fast Money answer |
+| `T` | Toggle clean TV Broadcast View |
 | `F` | Toggle Fullscreen |
 | `M` | Mute / Unmute sound effects |
 | `Esc` | Close open modal |

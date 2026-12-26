@@ -7,7 +7,6 @@ import {
   submitTextGuess,
   applyAnswerDecision,
   choosePlayOrPass,
-  revealAllRemaining,
   advanceAfterRound,
   swapCurrentQuestion,
   skipToGameOver,
@@ -46,6 +45,7 @@ let selectedMode = 'auto';
 let selectedPreset = 'classic';
 let selectedCategories = new Set(CATEGORIES.map(c => c.id));
 let hideTvSpoilers = false;
+let tvMode = false;
 let lastRenderedBoardKey = null;
 let lastProcessedEventId = 0;
 let strikeTimer = null;
@@ -55,16 +55,19 @@ let fmTimerPaused = false;
 let fmSelectedSet = 0;
 let fmTimed = true;
 let feedbackState = null; // { text, tone }
+let deferredInstallPrompt = null;
+let wakeLockSentinel = null;
 
 const confetti = new ConfettiEngine($('confetti-canvas'));
 const channel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(CHANNEL_NAME) : null;
 
-// ==================== INITIALIZATION ====================
+// ==================== INITIALIZATION & PWA ====================
 
 function init() {
   if (customQuestions.length > 0) {
     selectedCategories.add('custom');
   }
+  initPwaSupport();
   renderCategoryGrid();
   updateCustomQList();
   bindLobbyEvents();
@@ -73,6 +76,75 @@ function init() {
   bindKeyboardShortcuts();
   bindBroadcastChannel();
   renderAll();
+}
+
+function isRunningAsPwa() {
+  return (
+    window.matchMedia?.('(display-mode: fullscreen)')?.matches ||
+    window.matchMedia?.('(display-mode: standalone)')?.matches ||
+    window.navigator.standalone === true
+  );
+}
+
+function initPwaSupport() {
+  // Register offline-capable service worker for full-screen saved PWA support
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
+  }
+
+  const standalone = isRunningAsPwa();
+  document.body.classList.toggle('pwa-standalone', standalone);
+
+  // If iOS saved PWA (fullscreen API unsupported because app is already edge-to-edge full screen), hide redundant Fullscreen button
+  const canFullscreen = Boolean(
+    document.documentElement.requestFullscreen || document.documentElement.webkitRequestFullscreen
+  );
+  if (standalone && !canFullscreen) {
+    $('btn-fullscreen')?.classList.add('hidden');
+    $('btn-tv-fullscreen')?.classList.add('hidden');
+  }
+
+  // Capture Android/Desktop Chrome/Edge Install PWA prompt
+  window.addEventListener('beforeinstallprompt', e => {
+    e.preventDefault();
+    deferredInstallPrompt = e;
+    $('btn-install-pwa')?.classList.remove('hidden');
+  });
+
+  window.addEventListener('appinstalled', () => {
+    deferredInstallPrompt = null;
+    $('btn-install-pwa')?.classList.add('hidden');
+    document.body.classList.add('pwa-standalone');
+  });
+
+  // Re-acquire Screen Wake Lock when returning to the app during gameplay
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && state.phase !== 'setup') {
+      acquireWakeLock();
+    }
+  });
+}
+
+async function acquireWakeLock() {
+  if (!('wakeLock' in navigator) || wakeLockSentinel) return;
+  try {
+    wakeLockSentinel = await navigator.wakeLock.request('screen');
+    wakeLockSentinel.addEventListener('release', () => {
+      wakeLockSentinel = null;
+    });
+  } catch {
+    // Ignore unsupported or battery-saver rejections
+  }
+}
+
+async function releaseWakeLock() {
+  if (!wakeLockSentinel) return;
+  try {
+    await wakeLockSentinel.release();
+  } catch {
+    // Ignore
+  }
+  wakeLockSentinel = null;
 }
 
 function loadCustomQuestions() {
@@ -223,7 +295,7 @@ function renderCategoryGrid() {
 
   const totalPool = MAIN_QUESTIONS.filter(q => selectedCategories.has(q.category)).length
     + (selectedCategories.has('custom') ? customQuestions.length : 0);
-  $('pool-summary').textContent = `${totalPool} survey questions ready in pool`;
+  $('pool-summary').textContent = `${totalPool} survey questions ready`;
   $('custom-q-count').textContent = String(customQuestions.length);
 }
 
@@ -257,7 +329,8 @@ function bindLobbyEvents() {
     sound.ensureContext();
     const team1Name = $('input-team1').value.trim() || 'Team Gold';
     const team2Name = $('input-team2').value.trim() || 'Team Royal';
-    hideTvSpoilers = false;
+    // On short landscape devices, start with Host Key collapsed so the board is unobstructed
+    hideTvSpoilers = window.innerHeight < 560;
     feedbackState = null;
     lastRenderedBoardKey = null;
     stopFastMoneyTimer();
@@ -272,9 +345,27 @@ function bindLobbyEvents() {
       },
       customQuestions
     );
+    acquireWakeLock();
     sound.roundWin();
     onStateUpdated();
   });
+}
+
+function setTvMode(enabled) {
+  tvMode = Boolean(enabled);
+  document.body.classList.toggle('tv-mode', tvMode);
+  $('tv-floating-bar').classList.toggle('hidden', !tvMode);
+  $('btn-tv-mode')?.classList.toggle('active', tvMode);
+  if (tvMode) {
+    hideTvSpoilers = true;
+  }
+  renderHostTray();
+}
+
+function syncSoundButtons() {
+  const muted = sound.muted;
+  $('btn-toggle-sound').textContent = muted ? '🔇 Muted' : '🔊 Sound';
+  $('btn-tv-sound').textContent = muted ? '🔇' : '🔊';
 }
 
 function bindTopbarEvents() {
@@ -286,12 +377,36 @@ function bindTopbarEvents() {
     }
   });
 
-  $('btn-toggle-sound').addEventListener('click', () => {
-    const nextMuted = !sound.muted;
-    sound.setMuted(nextMuted);
-    $('btn-toggle-sound').textContent = nextMuted ? '🔇 Muted' : '🔊 Sound On';
-    if (!nextMuted) sound.softBlip();
+  $('btn-install-pwa')?.addEventListener('click', async () => {
+    if (!deferredInstallPrompt) return;
+    deferredInstallPrompt.prompt();
+    try {
+      await deferredInstallPrompt.userChoice;
+    } catch {
+      // Ignore
+    }
+    deferredInstallPrompt = null;
+    $('btn-install-pwa').classList.add('hidden');
   });
+
+  const handleSoundToggle = () => {
+    sound.setMuted(!sound.muted);
+    syncSoundButtons();
+    if (!sound.muted) sound.softBlip();
+  };
+
+  $('btn-toggle-sound').addEventListener('click', handleSoundToggle);
+  $('btn-tv-sound').addEventListener('click', handleSoundToggle);
+
+  $('btn-tv-mode').addEventListener('click', () => {
+    setTvMode(!tvMode);
+  });
+
+  $('btn-exit-tv').addEventListener('click', () => {
+    setTvMode(false);
+  });
+
+  $('btn-tv-fullscreen').addEventListener('click', toggleFullscreen);
 
   $('btn-toggle-mode').addEventListener('click', () => {
     const next = state.mode === 'auto' ? 'host' : 'auto';
@@ -337,6 +452,8 @@ function bindTopbarEvents() {
 
 function returnToLobby() {
   stopFastMoneyTimer();
+  setTvMode(false);
+  releaseWakeLock();
   state = createInitialState({
     mode: selectedMode,
     preset: selectedPreset,
@@ -349,10 +466,20 @@ function returnToLobby() {
 }
 
 function toggleFullscreen() {
-  if (!document.fullscreenElement) {
-    document.documentElement.requestFullscreen?.().catch(() => {});
+  const docEl = document.documentElement;
+  const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+  if (!fsEl) {
+    const req = docEl.requestFullscreen || docEl.webkitRequestFullscreen;
+    if (req) {
+      Promise.resolve(req.call(docEl))
+        .then(() => {
+          screen.orientation?.lock?.('landscape').catch(() => {});
+        })
+        .catch(() => {});
+    }
   } else {
-    document.exitFullscreen?.().catch(() => {});
+    const exit = document.exitFullscreen || document.webkitExitFullscreen;
+    exit?.call(document)?.catch?.(() => {});
   }
 }
 
@@ -491,7 +618,12 @@ function bindKeyboardShortcuts() {
       return;
     }
     if (key === 'm') {
-      $('btn-toggle-sound').click();
+      sound.setMuted(!sound.muted);
+      syncSoundButtons();
+      return;
+    }
+    if (key === 't' && state.phase !== 'setup') {
+      setTvMode(!tvMode);
       return;
     }
 
@@ -559,7 +691,7 @@ function processLastEvent() {
       sound.ding();
       setTimeout(() => sound.roundWin(), 240);
       feedbackState = {
-        text: `🎯 #1 ANSWER! ${state.teams[ev.team].name} wins the Face-Off immediately!`,
+        text: `🎯 #1 ANSWER! ${state.teams[ev.team].name} wins Face-Off!`,
         tone: 'success'
       };
       break;
@@ -567,7 +699,7 @@ function processLastEvent() {
     case 'faceoff_hit': {
       sound.ding();
       feedbackState = {
-        text: `✅ Survey says #${ev.index + 1}! Now ${state.teams[ev.nextTeam].name} gets a chance to beat it!`,
+        text: `✅ #${ev.index + 1} on board! ${state.teams[ev.nextTeam].name} to beat it!`,
         tone: 'success'
       };
       break;
@@ -576,7 +708,7 @@ function processLastEvent() {
       sound.ding();
       setTimeout(() => sound.roundWin(), 220);
       feedbackState = {
-        text: `🏆 ${state.teams[ev.team].name} wins the Face-Off with #${ev.index + 1}!`,
+        text: `🏆 ${state.teams[ev.team].name} wins Face-Off with #${ev.index + 1}!`,
         tone: 'success'
       };
       break;
@@ -584,7 +716,7 @@ function processLastEvent() {
     case 'faceoff_lower_hit': {
       sound.ding();
       feedbackState = {
-        text: `On the board at #${ev.index + 1}, but ${state.teams[ev.winner].name} had the higher answer!`,
+        text: `#${ev.index + 1} on board — ${state.teams[ev.winner].name} had higher rank!`,
         tone: 'warn'
       };
       break;
@@ -593,7 +725,7 @@ function processLastEvent() {
       sound.strike();
       showStrikeOverlay(1);
       feedbackState = {
-        text: `❌ Strike! Now ${state.teams[ev.nextTeam].name}'s turn to get on the board!`,
+        text: `❌ Miss! ${state.teams[ev.nextTeam].name}'s turn to get on the board!`,
         tone: 'danger'
       };
       break;
@@ -611,8 +743,8 @@ function processLastEvent() {
       sound.softBlip();
       feedbackState = {
         text: ev.decision === 'pass'
-          ? `${state.teams[ev.winner].name} PASSED! ${state.teams[ev.controllingTeam].name} must play the board!`
-          : `${state.teams[ev.controllingTeam].name} chose to PLAY the board!`,
+          ? `${state.teams[ev.winner].name} PASSED to ${state.teams[ev.controllingTeam].name}!`
+          : `${state.teams[ev.controllingTeam].name} chose to PLAY!`,
         tone: 'info'
       };
       break;
@@ -620,7 +752,7 @@ function processLastEvent() {
     case 'correct_answer': {
       sound.ding();
       feedbackState = {
-        text: `✅ Survey says: ${state.currentQuestion.answers[ev.index].text} (+${ev.points})!`,
+        text: `✅ ${state.currentQuestion.answers[ev.index].text} (+${ev.points})`,
         tone: 'success'
       };
       break;
@@ -628,7 +760,7 @@ function processLastEvent() {
     case 'already_revealed': {
       sound.softBlip();
       feedbackState = {
-        text: `Already on the board ("${ev.text}") — no strike! Try another answer.`,
+        text: `Already on board ("${ev.text}") — no strike!`,
         tone: 'warn'
       };
       break;
@@ -637,7 +769,7 @@ function processLastEvent() {
       sound.strike();
       showStrikeOverlay(ev.strikeCount);
       feedbackState = {
-        text: `❌ Strike ${ev.strikeCount} of 3 for ${state.teams[ev.team].name}!`,
+        text: `❌ Strike ${ev.strikeCount}/3 for ${state.teams[ev.team].name}!`,
         tone: 'danger'
       };
       break;
@@ -647,7 +779,7 @@ function processLastEvent() {
       showStrikeOverlay(3);
       setTimeout(() => sound.stealAlert(), 650);
       feedbackState = {
-        text: `🚨 THREE STRIKES! ${state.teams[ev.stealTeam].name}, huddle up — ONE answer to STEAL the bank!`,
+        text: `🚨 3 STRIKES! ${state.teams[ev.stealTeam].name} gets 1 shot to STEAL!`,
         tone: 'danger'
       };
       break;
@@ -659,7 +791,7 @@ function processLastEvent() {
         confetti.burst(110, false);
       }, 280);
       feedbackState = {
-        text: `🎉 BOARD CLEARED! ${state.teams[ev.winner].name} banks +${ev.points} points!`,
+        text: `🎉 BOARD CLEARED! ${state.teams[ev.winner].name} +${ev.points} pts!`,
         tone: 'success'
       };
       break;
@@ -671,7 +803,7 @@ function processLastEvent() {
         confetti.burst(130, true);
       }, 280);
       feedbackState = {
-        text: `🔥 STEAL SUCCESSFUL! ${state.teams[ev.winner].name} steals +${ev.points} points!`,
+        text: `🔥 STOLEN! ${state.teams[ev.winner].name} takes +${ev.points} pts!`,
         tone: 'success'
       };
       break;
@@ -681,7 +813,7 @@ function processLastEvent() {
       showStrikeOverlay(1);
       setTimeout(() => sound.roundWin(), 650);
       feedbackState = {
-        text: `🛡️ Steal missed! ${state.teams[ev.winner].name} keeps +${ev.points} points!`,
+        text: `🛡️ Steal missed! ${state.teams[ev.winner].name} keeps +${ev.points} pts!`,
         tone: 'warn'
       };
       break;
@@ -689,7 +821,7 @@ function processLastEvent() {
     case 'sudden_death_start': {
       sound.stealAlert();
       feedbackState = {
-        text: '⚡ TIE GAME! SUDDEN DEATH — Top #1 Answer Only for Triple Points!',
+        text: '⚡ TIE GAME! SUDDEN DEATH — #1 Answer Only (3×)!',
         tone: 'warn'
       };
       break;
@@ -715,7 +847,7 @@ function processLastEvent() {
     case 'fast_money_duplicate': {
       sound.duplicate();
       feedbackState = {
-        text: `🚫 UH-OH! "${ev.guess}" was already said by Player 1! Give another answer!`,
+        text: `🚫 UH-OH! "${ev.guess}" was already said by Player 1! Try another!`,
         tone: 'danger'
       };
       break;
@@ -842,6 +974,11 @@ function renderAll() {
   const inFastMoney = state.phase.startsWith('fast_money_');
   const inGameOver = state.phase === 'game_over';
 
+  document.body.classList.toggle('stage-active', inMainStage);
+  if (!inMainStage && tvMode) {
+    setTvMode(false);
+  }
+
   $('view-setup').classList.toggle('hidden', state.phase !== 'setup');
   $('view-stage').classList.toggle('hidden', !inMainStage);
   $('view-fast-money').classList.toggle('hidden', !inFastMoney);
@@ -850,6 +987,7 @@ function renderAll() {
   // Topbar context buttons
   const playingAny = state.phase !== 'setup';
   $('btn-new-game').classList.toggle('hidden', !playingAny);
+  $('btn-tv-mode').classList.toggle('hidden', !inMainStage);
   $('btn-toggle-mode').classList.toggle('hidden', !inMainStage);
   $('btn-host-remote').classList.toggle('hidden', !inMainStage);
   $('btn-score-modal').classList.toggle('hidden', !playingAny);
@@ -858,14 +996,14 @@ function renderAll() {
   $('btn-swap-q').classList.toggle('hidden', !canSwap);
 
   if (inMainStage) {
-    $('btn-toggle-mode').textContent = state.mode === 'host' ? '🎤 Mode: TV Host' : '🤖 Mode: Auto-Match';
+    $('btn-toggle-mode').textContent = state.mode === 'host' ? '🎤 Host' : '🤖 Auto';
     $('btn-toggle-mode').classList.toggle('active', state.mode === 'host');
     $('topbar-round-info').textContent = state.isSuddenDeath
       ? '⚡ Sudden Death · 3×'
-      : `Round ${state.roundIndex + 1} of ${state.multipliers.length} · ${state.multiplier}× Points`;
+      : `Round ${state.roundIndex + 1}/${state.multipliers.length} · ${state.multiplier}×`;
     renderStage();
   } else if (inFastMoney) {
-    $('topbar-round-info').textContent = '⚡ Fast Money Bonus Round';
+    $('topbar-round-info').textContent = '⚡ Fast Money Bonus';
     renderFastMoney();
   } else if (inGameOver) {
     $('topbar-round-info').textContent = '🏆 Final Results';
@@ -876,7 +1014,6 @@ function renderAll() {
 }
 
 function renderStage() {
-  // 1. Scoreboard HUD
   const activeTeam = getActiveTeamId();
   const isSteal = state.phase === 'steal';
 
@@ -892,7 +1029,7 @@ function renderStage() {
     if (activeTeam === i) {
       pill.classList.remove('hidden');
       if (isSteal) pill.textContent = 'Chance to Steal!';
-      else if (state.phase === 'faceoff' || state.phase === 'sudden_death') pill.textContent = 'Face-Off Turn';
+      else if (state.phase === 'faceoff' || state.phase === 'sudden_death') pill.textContent = 'Face-Off';
       else if (state.phase === 'play_or_pass') pill.textContent = 'Play or Pass';
       else pill.textContent = 'Playing Board';
     } else {
@@ -914,11 +1051,11 @@ function renderStage() {
   multPill.className = `multiplier-pill ${state.multiplier === 2 ? 'mult-2' : state.multiplier >= 3 ? 'mult-3' : ''}`;
   multPill.textContent = state.isSuddenDeath
     ? 'Sudden Death · 3×'
-    : `Round ${state.roundIndex + 1} · ${state.multiplier === 1 ? 'Single' : state.multiplier === 2 ? 'Double (2×)' : 'Triple (3×)'}`;
+    : `R${state.roundIndex + 1} · ${state.multiplier === 1 ? 'Single' : state.multiplier === 2 ? 'Double 2×' : 'Triple 3×'}`;
 
   // Question Banner
   const catObj = CATEGORIES.find(c => c.id === state.currentQuestion?.category);
-  $('question-category-label').textContent = catObj ? `${catObj.icon} ${catObj.name}` : '✨ Custom Family Survey';
+  $('question-category-label').textContent = catObj ? `${catObj.icon} ${catObj.name}` : '✨ Custom Survey';
 
   const badge = $('phase-badge');
   badge.className = 'phase-badge';
@@ -929,7 +1066,7 @@ function renderStage() {
     badge.textContent = '🚨 CHANCE TO STEAL!';
     badge.classList.add('steal');
   } else if (state.phase === 'sudden_death') {
-    badge.textContent = '⚡ SUDDEN DEATH — TOP ANSWER ONLY!';
+    badge.textContent = '⚡ SUDDEN DEATH (#1 ONLY)';
     badge.classList.add('sudden');
   } else if (state.phase === 'round_end') {
     badge.textContent = 'ROUND COMPLETE';
@@ -937,10 +1074,7 @@ function renderStage() {
 
   $('question-text').textContent = state.currentQuestion?.prompt || '';
 
-  // 2. Answer Board Tiles (preserve DOM for smooth 3D flip!)
   renderBoardTiles();
-
-  // 3. Control Deck & Host Tray
   renderControlDeck();
   renderHostTray();
 }
@@ -1006,7 +1140,6 @@ function renderBoardTiles() {
     });
   }
 
-  // Update flip states on existing DOM nodes so 3D CSS transition fires cleanly
   const clickableNow =
     state.phase === 'round_end' ||
     (state.mode === 'host' &&
@@ -1044,18 +1177,18 @@ function renderControlDeck() {
   // 1. Face-Off or Sudden Death waiting for Buzzer
   if ((state.phase === 'faceoff' || state.phase === 'sudden_death') && state.faceoff.activeTeam === null) {
     statusEl.innerHTML = state.isSuddenDeath
-      ? '⚡ <strong>SUDDEN DEATH!</strong> First team to buzz in and name the #1 answer wins the game!'
-      : '🔔 <strong>FACE-OFF!</strong> Two players step up — hit your buzzer (or press <kbd>A</kbd> / <kbd>L</kbd>) to answer first!';
+      ? '⚡ <strong>SUDDEN DEATH!</strong> Buzz in and name the #1 answer to win!'
+      : '🔔 <strong>FACE-OFF!</strong> Hit your buzzer (<kbd>A</kbd> / <kbd>L</kbd>) to answer first!';
 
     bodyEl.innerHTML = `
       <div class="buzzer-grid">
         <button type="button" class="buzzer-btn team-0" id="btn-buzz-0">
           <span>🔔 ${escapeHtml(state.teams[0].name)}</span>
-          <span class="kbd-hint">Press A or Click</span>
+          <span class="kbd-hint">Key: A</span>
         </button>
         <button type="button" class="buzzer-btn team-1" id="btn-buzz-1">
           <span>🔔 ${escapeHtml(state.teams[1].name)}</span>
-          <span class="kbd-hint">Press L or Click</span>
+          <span class="kbd-hint">Key: L</span>
         </button>
       </div>
     `;
@@ -1068,7 +1201,7 @@ function renderControlDeck() {
   if (state.phase === 'play_or_pass') {
     const winner = state.teams[state.faceoff.winner];
     const other = state.teams[1 - state.faceoff.winner];
-    statusEl.innerHTML = `🏆 <strong>${escapeHtml(winner.name)}</strong> won the Face-Off! Will you <strong>PLAY</strong> the board or <strong>PASS</strong> to ${escapeHtml(other.name)}?`;
+    statusEl.innerHTML = `🏆 <strong>${escapeHtml(winner.name)}</strong> won Face-Off! <strong>PLAY</strong> or <strong>PASS</strong>?`;
     bodyEl.innerHTML = `
       <div class="action-center-row">
         <button type="button" class="btn btn-gold btn-lg" id="btn-choose-play">▶ Play the Board</button>
@@ -1088,14 +1221,14 @@ function renderControlDeck() {
     const isFinal = state.isSuddenDeath || (state.roundIndex + 1 >= state.multipliers.length);
 
     let nextLabel = 'Next Round →';
-    if (state.isSuddenDeath) nextLabel = '🏆 See Final Podium →';
-    else if (isFinal && state.teams[0].score === state.teams[1].score) nextLabel = '⚡ Start Sudden Death Tiebreaker →';
-    else if (isFinal) nextLabel = '⚡ Continue to Fast Money / Podium →';
+    if (state.isSuddenDeath) nextLabel = '🏆 Final Podium →';
+    else if (isFinal && state.teams[0].score === state.teams[1].score) nextLabel = '⚡ Sudden Death →';
+    else if (isFinal) nextLabel = '⚡ Fast Money / Podium →';
 
-    statusEl.innerHTML = `🎉 <strong>${escapeHtml(winner.name)}</strong> wins <strong>+${state.roundPointsAwarded} points</strong> this round!`;
+    statusEl.innerHTML = `🎉 <strong>${escapeHtml(winner.name)}</strong> banks <strong>+${state.roundPointsAwarded} pts</strong>!`;
     bodyEl.innerHTML = `
       <div class="action-center-row">
-        ${hasUnrevealed ? '<button type="button" class="btn btn-blue" id="btn-reveal-missed">👀 Reveal Missed Answers</button>' : ''}
+        ${hasUnrevealed ? '<button type="button" class="btn btn-blue" id="btn-reveal-missed">👀 Reveal Missed</button>' : ''}
         <button type="button" class="btn btn-gold btn-lg" id="btn-next-round">${nextLabel}</button>
       </div>
     `;
@@ -1108,23 +1241,23 @@ function renderControlDeck() {
     return;
   }
 
-  // 4. Active Guessing (Face-Off active, Playing, Steal, or Sudden Death active)
+  // 4. Active Guessing
   const team = state.teams[getActiveTeamId()];
   if (state.phase === 'faceoff') {
     if (state.faceoff.firstResult) {
-      statusEl.innerHTML = `<strong>${escapeHtml(team.name)}</strong>: Beat rank <strong>#${state.faceoff.firstResult.answerIndex + 1}</strong> to win the Face-Off!`;
+      statusEl.innerHTML = `<strong>${escapeHtml(team.name)}</strong>: Beat rank <strong>#${state.faceoff.firstResult.answerIndex + 1}</strong>!`;
     } else if (state.faceoff.firstShotTaken) {
-      statusEl.innerHTML = `<strong>${escapeHtml(team.name)}</strong>: Get <strong>ANY answer</strong> on the board to win the Face-Off!`;
+      statusEl.innerHTML = `<strong>${escapeHtml(team.name)}</strong>: Hit <strong>ANY answer</strong> to win Face-Off!`;
     } else {
-      statusEl.innerHTML = `<strong>${escapeHtml(team.name)}</strong> buzzed in! Give your Face-Off answer:`;
+      statusEl.innerHTML = `<strong>${escapeHtml(team.name)}</strong> buzzed in! Answer:`;
     }
   } else if (state.phase === 'steal') {
-    statusEl.innerHTML = `🚨 <strong>STEAL ATTEMPT!</strong> <strong>${escapeHtml(team.name)}</strong> — huddle up and give ONE answer to steal <strong>${state.roundBank * state.multiplier} pts</strong>!`;
+    statusEl.innerHTML = `🚨 <strong>STEAL!</strong> <strong>${escapeHtml(team.name)}</strong> — 1 answer to steal <strong>${state.roundBank * state.multiplier} pts</strong>!`;
   } else if (state.phase === 'sudden_death') {
-    statusEl.innerHTML = `⚡ <strong>${escapeHtml(team.name)}</strong> — Name the <strong>#1 top answer</strong> to win it all!`;
+    statusEl.innerHTML = `⚡ <strong>${escapeHtml(team.name)}</strong> — Name the <strong>#1 answer</strong>!`;
   } else {
     const remaining = state.currentQuestion.answers.length - state.revealedIndices.length;
-    statusEl.innerHTML = `<strong>${escapeHtml(team.name)}</strong> is playing — <strong>${remaining}</strong> ${remaining === 1 ? 'answer' : 'answers'} left · <strong>${state.strikes}/3</strong> strikes`;
+    statusEl.innerHTML = `<strong>${escapeHtml(team.name)}</strong> playing · <strong>${remaining}</strong> left · <strong>${state.strikes}/3</strong> strikes`;
   }
 
   if (state.mode === 'auto') {
@@ -1135,10 +1268,10 @@ function renderControlDeck() {
           class="guess-input"
           type="text"
           autocomplete="off"
-          placeholder="Type ${escapeHtml(team.name)}'s guess and press Enter..."
+          placeholder="Type ${escapeHtml(team.name)}'s guess..."
         />
         <button type="submit" class="btn btn-gold">Survey Says!</button>
-        <button type="button" class="btn btn-red" id="btn-manual-strike" title="Skip / Give Strike">✕ Strike</button>
+        <button type="button" class="btn btn-red" id="btn-manual-strike" title="Skip / Strike">✕ Strike</button>
       </form>
     `;
 
@@ -1157,10 +1290,9 @@ function renderControlDeck() {
     });
     setTimeout(() => input?.focus(), 20);
   } else {
-    // Host Mode quick controls
     bodyEl.innerHTML = `
       <div class="action-center-row">
-        <button type="button" class="btn btn-red btn-lg" id="btn-host-strike">✕ Wrong Answer (Strike) [X]</button>
+        <button type="button" class="btn btn-red" id="btn-host-strike">✕ Wrong Answer (Strike) [X]</button>
         ${(state.phase === 'faceoff' || state.phase === 'sudden_death') && !state.faceoff.firstShotTaken
           ? '<button type="button" class="btn btn-ghost" id="btn-reset-buzz">↺ Re-open Buzzers</button>'
           : ''}
@@ -1179,7 +1311,7 @@ function renderControlDeck() {
 
 function renderHostTray() {
   const tray = $('host-tray');
-  const showTray = state.mode === 'host' && state.currentQuestion && state.phase !== 'play_or_pass';
+  const showTray = state.mode === 'host' && !tvMode && state.currentQuestion && state.phase !== 'play_or_pass';
   if (!showTray) {
     tray.classList.add('hidden');
     return;
@@ -1196,9 +1328,9 @@ function renderHostTray() {
 
   tray.innerHTML = `
     <div class="host-tray-header">
-      <span>🎤 Host Answer Key ${hideTvSpoilers ? '(Hidden for TV — use Host Remote)' : '(Click an answer or press 1–8)'}</span>
+      <span>🎤 Host Key ${hideTvSpoilers ? '(Hidden for TV)' : '(Click or press 1–8)'}</span>
       <button type="button" class="pill-btn" id="btn-toggle-spoilers">
-        ${hideTvSpoilers ? '👁️ Show Host Key' : '🙈 Hide Key on TV'}
+        ${hideTvSpoilers ? '👁️ Show Key' : '🙈 Hide Key'}
       </button>
     </div>
     ${hideTvSpoilers ? '' : `
@@ -1234,23 +1366,22 @@ function renderHostTray() {
 function renderFastMoney() {
   const container = $('fm-container');
 
-  // 1. Intro Screen
   if (state.phase === 'fast_money_intro') {
     const winner = state.teams[state.winnerTeam ?? 0];
     container.innerHTML = `
       <div style="text-align:center;">
         <div class="trophy-emoji">⚡</div>
         <h2 class="winner-title" style="margin-bottom:6px;">${escapeHtml(winner.name)} Wins the Main Game!</h2>
-        <p style="color:#cbd5e1;font-size:1.05rem;margin-top:0;">
-          Final Score: <strong>${escapeHtml(state.teams[0].name)} ${state.teams[0].score}</strong> — <strong>${escapeHtml(state.teams[1].name)} ${state.teams[1].score}</strong>
+        <p style="color:#cbd5e1;font-size:1.02rem;margin-top:0;">
+          Score: <strong>${escapeHtml(state.teams[0].name)} ${state.teams[0].score}</strong> — <strong>${escapeHtml(state.teams[1].name)} ${state.teams[1].score}</strong>
         </p>
-        <div style="margin:22px auto;padding:18px;border-radius:16px;background:rgba(4,10,30,0.8);border:1.5px solid rgba(251,191,36,0.4);max-width:620px;">
-          <h3 style="margin:0 0 8px;font-family:var(--font-display);font-size:1.5rem;color:#fde047;text-transform:uppercase;">Bonus Round: Fast Money!</h3>
-          <p style="color:#cbd5e1;font-size:0.92rem;line-height:1.5;margin:0 0 16px;">
-            Pick 2 players from <strong>${escapeHtml(winner.name)}</strong>! Each answers the same 5 rapid-fire questions (no duplicate answers!). Combine for <strong>200+ points</strong> to win the Grand Championship!
+        <div style="margin:16px auto;padding:16px;border-radius:16px;background:rgba(4,10,30,0.8);border:1.5px solid rgba(251,191,36,0.4);max-width:640px;">
+          <h3 style="margin:0 0 6px;font-family:var(--font-display);font-size:1.45rem;color:#fde047;text-transform:uppercase;">Bonus Round: Fast Money!</h3>
+          <p style="color:#cbd5e1;font-size:0.9rem;line-height:1.45;margin:0 0 14px;">
+            Pick 2 players from <strong>${escapeHtml(winner.name)}</strong>! Each answers 5 rapid-fire questions (no duplicates!). Hit <strong>200+ points</strong> to win!
           </p>
-          <div style="display:flex;justify-content:center;gap:10px;flex-wrap:wrap;margin-bottom:16px;">
-            <select id="fm-set-select" class="text-input" style="max-width:260px;font-size:0.92rem;">
+          <div style="display:flex;justify-content:center;gap:10px;flex-wrap:wrap;margin-bottom:14px;">
+            <select id="fm-set-select" class="text-input" style="max-width:260px;font-size:0.9rem;">
               ${FAST_MONEY_SETS.map((s, idx) => `<option value="${idx}" ${idx === fmSelectedSet ? 'selected' : ''}>Set ${idx + 1}: ${escapeHtml(s.name)}</option>`).join('')}
             </select>
             <button type="button" class="pill-btn ${fmTimed ? 'active' : ''}" id="btn-fm-timed">
@@ -1259,7 +1390,7 @@ function renderFastMoney() {
           </div>
           <div class="action-center-row">
             <button type="button" class="btn btn-gold btn-lg" id="btn-fm-go">⚡ Start Fast Money (Player 1)</button>
-            <button type="button" class="btn btn-ghost" id="btn-fm-skip">Skip to Winner Podium</button>
+            <button type="button" class="btn btn-ghost" id="btn-fm-skip">Skip to Podium</button>
           </div>
         </div>
       </div>
@@ -1285,7 +1416,6 @@ function renderFastMoney() {
   const fm = state.fastMoney;
   if (!fm) return;
 
-  // 2. Player 1 or Player 2 Rapid-Fire Turn
   if (state.phase === 'fast_money_p1' || state.phase === 'fast_money_p2') {
     const isP1 = state.phase === 'fast_money_p1';
     const slotArr = isP1 ? fm.p1Answers : fm.p2Answers;
@@ -1295,7 +1425,7 @@ function renderFastMoney() {
       <div class="fm-header">
         <div>
           <span class="phase-badge">${escapeHtml(state.teams[fm.teamId].name)} · Player ${isP1 ? '1' : '2'} of 2</span>
-          <h2 class="fm-title">Fast Money — Question ${fm.currentQ + 1} of 5</h2>
+          <h2 class="fm-title">Fast Money — Q${fm.currentQ + 1} of 5</h2>
         </div>
         ${fm.timed ? `<div id="fm-timer-readout" class="fm-timer ${fmSecondsLeft <= 5 ? 'urgent' : ''}">${fmSecondsLeft}</div>` : '<span class="phase-badge">♾️ UNTIMED</span>'}
       </div>
@@ -1304,21 +1434,21 @@ function renderFastMoney() {
         ${slotArr.map((ans, idx) => `<div class="fm-dot ${ans ? 'done' : idx === fm.currentQ ? 'active' : ''}"></div>`).join('')}
       </div>
 
-      <div class="question-banner" style="margin-bottom:18px;">
+      <div class="question-banner" style="margin-bottom:14px;">
         <h3 class="question-text">${escapeHtml(q.prompt)}</h3>
       </div>
 
       <form id="fm-form" class="guess-form">
-        <input id="fm-input" class="guess-input" type="text" autocomplete="off" placeholder="Type Player ${isP1 ? '1' : '2'}'s answer and press Enter..." />
+        <input id="fm-input" class="guess-input" type="text" autocomplete="off" placeholder="Type Player ${isP1 ? '1' : '2'}'s answer..." />
         <button type="submit" class="btn btn-gold">Lock In →</button>
         <button type="button" class="btn btn-ghost" id="btn-fm-pass">Pass</button>
       </form>
 
-      ${feedbackState ? `<div class="feedback-banner ${feedbackState.tone}" style="margin-top:12px;">${escapeHtml(feedbackState.text)}</div>` : ''}
+      ${feedbackState ? `<div class="feedback-banner ${feedbackState.tone}" style="margin-top:10px;display:inline-block;">${escapeHtml(feedbackState.text)}</div>` : ''}
 
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:16px;flex-wrap:wrap;gap:10px;">
-        <span style="color:#94a3b8;font-size:0.86rem;">
-          ${isP1 ? 'Player 2 should NOT look at the screen!' : 'Remember: If you repeat Player 1’s answer, you’ll hear the double buzzer!'}
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;flex-wrap:wrap;gap:10px;">
+        <span style="color:#94a3b8;font-size:0.84rem;">
+          ${isP1 ? 'Player 2: look away from the screen!' : 'Duplicate answers trigger the UH-OH double buzzer!'}
         </span>
         ${fm.timed ? `<button type="button" class="pill-btn" id="btn-fm-pause">${fmTimerPaused ? '▶ Resume Clock' : '⏸ Pause Clock'}</button>` : ''}
       </div>
@@ -1344,15 +1474,14 @@ function renderFastMoney() {
     return;
   }
 
-  // 3. Handoff Curtain Screen
   if (state.phase === 'fast_money_handoff') {
     container.innerHTML = `
-      <div style="text-align:center;padding:24px 12px;">
+      <div style="text-align:center;padding:18px 12px;">
         <div class="trophy-emoji">🙈</div>
         <h2 class="winner-title">Player 1 Locked In!</h2>
-        <p style="color:#cbd5e1;font-size:1.08rem;max-width:520px;margin:10px auto 24px;">
-          Player 1's answers are safely hidden. Bring <strong>Player 2</strong> to the screen!
-          They'll answer the same 5 questions — any duplicate triggers the <strong>UH-OH!</strong> buzzer.
+        <p style="color:#cbd5e1;font-size:1.02rem;max-width:540px;margin:8px auto 20px;">
+          Player 1's answers are hidden. Bring <strong>Player 2</strong> in!
+          Any duplicate answer will trigger the <strong>UH-OH!</strong> double buzzer.
         </p>
         <button type="button" class="btn btn-gold btn-lg" id="btn-fm-p2-start">
           ▶ Start Player 2 (${fm.timed ? `${fm.p2Duration}s Clock` : 'Untimed'})
@@ -1366,7 +1495,6 @@ function renderFastMoney() {
     return;
   }
 
-  // 4. Dramatic Reveal Board
   if (state.phase === 'fast_money_reveal') {
     const total = getFastMoneyRevealedTotal(fm);
     const allRevealed = fm.revealedRows >= 10;
@@ -1379,7 +1507,7 @@ function renderFastMoney() {
           <h2 class="fm-title">Fast Money Survey Results</h2>
         </div>
         ${allRevealed
-          ? `<span class="phase-badge ${wonGrand ? '' : 'steal'}" style="font-size:1rem;padding:6px 14px;">${wonGrand ? '🏆 200+ GRAND WIN!' : `Finished at ${total} Pts`}</span>`
+          ? `<span class="phase-badge ${wonGrand ? '' : 'steal'}" style="font-size:0.95rem;padding:5px 14px;">${wonGrand ? '🏆 200+ GRAND WIN!' : `Finished at ${total} Pts`}</span>`
           : ''}
       </div>
 
@@ -1414,18 +1542,18 @@ function renderFastMoney() {
 
       <div class="fm-total-bar">
         <div>
-          <div style="font-size:0.78rem;text-transform:uppercase;letter-spacing:0.1em;color:#94a3b8;font-weight:700;">Fast Money Total</div>
-          <div style="font-size:0.9rem;color:#cbd5e1;">Need ${Math.max(0, fm.targetScore - total)} more points to hit ${fm.targetScore}</div>
+          <div style="font-size:0.74rem;text-transform:uppercase;letter-spacing:0.1em;color:#94a3b8;font-weight:700;">Fast Money Total</div>
+          <div style="font-size:0.86rem;color:#cbd5e1;">Need ${Math.max(0, fm.targetScore - total)} more to hit ${fm.targetScore}</div>
         </div>
         <div class="fm-total-score">${total} / ${fm.targetScore}</div>
       </div>
 
-      <div class="action-center-row" style="margin-top:20px;">
+      <div class="action-center-row" style="margin-top:16px;">
         ${!allRevealed ? `
-          <button type="button" class="btn btn-gold btn-lg" id="btn-fm-reveal-one">🔔 Reveal Next Answer (Space)</button>
+          <button type="button" class="btn btn-gold btn-lg" id="btn-fm-reveal-one">🔔 Reveal Next (Space)</button>
           <button type="button" class="btn btn-blue" id="btn-fm-reveal-all">Reveal All</button>
         ` : `
-          <button type="button" class="btn btn-gold btn-lg" id="btn-fm-finish">🏆 Go to Victory Podium</button>
+          <button type="button" class="btn btn-gold btn-lg" id="btn-fm-finish">🏆 Victory Podium</button>
         `}
       </div>
     `;
@@ -1464,7 +1592,7 @@ function renderGameOver() {
   container.innerHTML = `
     <div class="trophy-emoji">🏆</div>
     <h2 class="winner-title">${escapeHtml(winner.name)} Wins!</h2>
-    <p style="color:#cbd5e1;font-size:1.05rem;margin-top:0;">
+    <p style="color:#cbd5e1;font-size:1.02rem;margin-top:0;">
       ${fmTotal !== null
         ? (fmTotal >= 200
             ? `Grand Champions! Scored ${fmTotal} points in Fast Money!`
@@ -1475,18 +1603,18 @@ function renderGameOver() {
     <div class="final-scores-row">
       ${state.teams.map((t, i) => `
         <div class="final-score-tile ${i === winIdx ? 'winner' : ''}">
-          <div style="font-size:0.8rem;text-transform:uppercase;letter-spacing:0.1em;color:${i === winIdx ? '#fde047' : '#94a3b8'};font-weight:700;">
+          <div style="font-size:0.78rem;text-transform:uppercase;letter-spacing:0.1em;color:${i === winIdx ? '#fde047' : '#94a3b8'};font-weight:700;">
             ${i === winIdx ? '👑 Champions' : 'Runner-Up'}
           </div>
-          <div style="font-family:var(--font-display);font-size:1.55rem;text-transform:uppercase;margin:4px 0;">${escapeHtml(t.name)}</div>
+          <div style="font-family:var(--font-display);font-size:1.45rem;text-transform:uppercase;margin:4px 0;">${escapeHtml(t.name)}</div>
           <div class="final-score-num">${t.score}</div>
         </div>
       `).join('')}
     </div>
 
     <div class="action-center-row">
-      <button type="button" class="btn btn-gold btn-lg" id="btn-rematch">🔄 Instant Rematch (Fresh Questions)</button>
-      <button type="button" class="btn btn-blue" id="btn-back-lobby">⚙️ Back to Setup Lobby</button>
+      <button type="button" class="btn btn-gold btn-lg" id="btn-rematch">🔄 Instant Rematch</button>
+      <button type="button" class="btn btn-blue" id="btn-back-lobby">⚙️ Setup Lobby</button>
     </div>
   `;
 
@@ -1501,12 +1629,12 @@ function renderGameOver() {
     feedbackState = null;
 
     state = startGame({ mode, preset, selectedCategories: cats, team1Name: t1, team2Name: t2 }, customQuestions);
-    // Avoid repeating questions from the game just played if plenty remain
     const freshPool = state.questionPool.filter(q => !usedSoFar.includes(q.id));
     if (freshPool.length >= state.multipliers.length + 1) {
       state.usedQuestionIds = usedSoFar;
       swapCurrentQuestion(state);
     }
+    acquireWakeLock();
     sound.roundWin();
     onStateUpdated();
   });
